@@ -19,13 +19,11 @@ stages:
   - job: 'Build'
     displayName: 'Preview build for ${{ parameters.moduleFolderName }}'
     steps:
-    - bash: sudo dnf install -y dotnet-sdk-10.0
-      displayName: Install .NET SDK 10.0
-
-    - bash: sudo dnf install -y "powershell-$(PS_VERSION)*"
-      displayName: Install PowerShell
+    - bash: sudo dnf install -y dotnet-sdk-10.0 "powershell-$(PS_VERSION)*" azure-cli
+      displayName: Install build dependencies
 
     - task: NuGetAuthenticate@1
+
     - task: AzureCLI@2
       inputs:
         azureSubscription: Scripting Metadata
