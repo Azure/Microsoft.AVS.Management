@@ -26,6 +26,10 @@ stages:
       displayName: Install PowerShell
 
     - task: NuGetAuthenticate@1
+
+    - bash: sudo dnf install -y azure-cli
+      displayName: Install Azure CLI
+
     - task: AzureCLI@2
       inputs:
         azureSubscription: Scripting Metadata
