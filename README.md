@@ -1,6 +1,16 @@
 # Project
 [Azure VMware Solution](https://azure.microsoft.com/en-us/services/azure-vmware/) - Powershell Functions for Administration of private VMware datacenters on Azure.
 
+## VM file lock diagnostics
+
+`Get-VmFileLock -VmName 'application-vm'` reports lock evidence for a VM's registered VMX, disk descriptors, API-exposed snapshot/parent chain, and descriptor backing extents. On vSAN it inspects the actual object `.lck` files, not just descriptors. It uses AVS platform-provided vCenter and registered-host ESXi SSH sessions; customers do not supply ESXi credentials. Owner MACs are mapped using both physical and VMkernel NICs. Results identify lock modes and owner hosts, not the lock-holding VM. Duplicate host mappings remain explicitly ambiguous.
+
+The command is read-only: it does not power off VMs, detach disks, delete files, restart services, or reboot hosts. Locks on running VMs can be normal. Missing files, unsupported extents, incomplete discovery, failed commands and tool crashes are **Unknown**, not unlocked. NFS and other non-VMFS/vSAN datastores are unsupported. Empty results do not prove that no lock exists.
+
+Run Command returns JSON in `NamedOutputs.Locks` and `NamedOutputs.Inspections`, with `InspectedFileCount` and `FailedFileCount`. Each inspection reports its file kind, status, evidence source and diagnostic details. Inspect these counts and details before interpreting an empty lock list. Unresolved or ambiguous ownership is not evidence that a file is unlocked. All-failed inspections or results exceeding the 32 KB output limit terminate with an error.
+
+The diagnostic reads at most 256 KB per descriptor, follows at most 32 backing levels per disk, and inspects at most 128 unique files. Native tools run noninteractively through the existing SSH session with ESXi `timeout -t` and SSH command timeouts. VMFS extent parsing has automated fixture coverage; nested-vSAN lab validation covered a powered-off baseline, foreign hot-add ownership, removal of that ownership, snapshot consolidation blocked by the foreign holder, and successful recovery after detach. This is not exhaustive datastore coverage or platform end-to-end certification. Contact Microsoft support for Unknown results, unresolved holders or supported corrective action; do not delete VMDKs or clear locks based only on this report.
+
 ## Contributing
 
 Before submitting a new function, ensure it follows the guidelines as defined in: [Scripting Guidelines](https://github.com/Azure/Microsoft.AVS.Management/blob/main/docs/README.md)

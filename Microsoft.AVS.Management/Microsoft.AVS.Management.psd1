@@ -12,7 +12,7 @@
     RootModule = 'Microsoft.AVS.Management.psm1'
 
     # Version number of this module.
-    ModuleVersion = '12.0.0'
+    ModuleVersion = '12.1.0'
 
     # Supported PSEditions
     # CompatiblePSEditions = @()
@@ -78,6 +78,7 @@
         'Set-CustomDRS'
         'Remove-CustomRole'
         'Get-EsxtopData'
+        'Get-VmFileLock'
         'Connect-VC'
         'Connect-SSOAdmin'
         'Connect-MOB'
