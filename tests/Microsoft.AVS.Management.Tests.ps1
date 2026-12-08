@@ -126,6 +126,9 @@ function Register-VmFileLockTest {
                 $output = if ($Command -like '*head -c*') {
                     "RW 2097152 VMFS `"vsan://11111111-1111-1111-1111-111111111111/$script:objectId`""
                 }
+                elseif ($Command -like '*vmfsfilelockinfo*') {
+                    '"file" is not locked by any ESX host and is Free'
+                }
                 else {
                     'gen 1, mode 0, owner 00000000-00000000-0000-000000000000 mtime 1'
                 }
@@ -167,7 +170,11 @@ function Register-VmFileLockTest {
             $global:NamedOutputs.FailedFileCount | Should -Be 0
             ($global:NamedOutputs.Locks | ConvertFrom-Json)[0].OwnerHost | Should -Be 'esx-owner.example.test'
             $global:NamedOutputs.Locks | Should -Match '^\['
-            Should -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management -Times 5 -Exactly
+            ($global:NamedOutputs.Inspections | ConvertFrom-Json).Source | Should -Not -Contain 'vmkfstools -D'
+            Should -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management -Times 4 -Exactly
+            Should -Not -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management -ParameterFilter {
+                $Command -like '*vmkfstools -D*'
+            }
             Should -Invoke Get-VM -ModuleName Microsoft.AVS.Management -Times 1 -Exactly -ParameterFilter {
                 $Name -eq 'test-vm' -and $Server.Name -eq 'test-vcenter'
             }
@@ -379,7 +386,7 @@ function Register-VmFileLockTest {
             $result.LockMode | Should -Not -Contain Free
         }
 
-        It 'retains owners from every fallback lock line' {
+        It 'retains owners from every primary lock line' {
             Mock Invoke-SSHCommand {
                 $output = if ($Command -like '*vmkfstools*') { @('unsupported lock dump') } else {
                     @(
@@ -396,7 +403,7 @@ function Register-VmFileLockTest {
             $global:NamedOutputs.FailedFileCount | Should -Be 0
         }
 
-        It 'rejects incomplete or inconsistent fallback owner evidence: <Case>' -TestCases @(
+        It 'rejects incomplete or inconsistent primary owner evidence when fallback is unusable: <Case>' -TestCases @(
             @{ Case = 'missing owner'; SecondLine = '"file" is locked in Read-Only mode by host having mac address []' }
             @{ Case = 'different mode'; SecondLine = '"file" is locked in Exclusive mode by host having mac address [00:50:56:44:55:66]' }
         ) {
@@ -453,7 +460,7 @@ function Register-VmFileLockTest {
             ($global:NamedOutputs.Inspections | ConvertFrom-Json | Where-Object Kind -EQ VsanObjectLock).Status | Should -Be Unknown
         }
 
-        It 'rejects a zero-exit fallback traceback after a recognized lock line' {
+        It 'rejects a zero-exit primary traceback after a recognized lock line when fallback is unusable' {
             Mock Invoke-SSHCommand {
                 $output = if ($Command -like '*vmkfstools*') { 'unsupported lock dump' } else {
                     '"file" is locked in Read-Only mode by host having mac address [00:50:56:aa:bb:cc]' +
@@ -468,12 +475,12 @@ function Register-VmFileLockTest {
             $global:NamedOutputs.Inspections | Should -Match 'did not return a completed, recognized result'
         }
 
-        It 'does not override an incomplete owner list with a contradictory free fallback' {
+        It 'does not override incomplete primary lock evidence with a contradictory free fallback' {
             Mock Invoke-SSHCommand {
                 $output = if ($Command -like '*vmkfstools*') {
-                    'gen 1, mode 2, owner 00000000-00000000-0000-000000000000 mtime 1' + "`nnum 2 gblnum 0"
+                    'gen 1, mode 0, owner 00000000-00000000-0000-000000000000 mtime 1'
                 }
-                else { '"file" is not locked by any ESX host and is Free' }
+                else { '"file" is locked in Read-Only mode by host having mac address []' }
                 [PSCustomObject]@{ ExitStatus = 0; Output = @($output) }
             } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession -ParameterFilter { $Command -like '*.lck*' }
             Get-VmFileLock -VmName 'test-vm' -WarningAction SilentlyContinue | Out-Null
@@ -687,7 +694,7 @@ function Register-VmFileLockTest {
             $publicText | Should -Match 'descriptor could not be read'
         }
 
-        It 'does not return an unrecognized fallback mode as customer data' {
+        It 'does not return an unrecognized primary mode as customer data' {
             Mock Invoke-SSHCommand {
                 $output = if ($Command -like '*vmkfstools*') { 'unrecognized dump' } else {
                     "`"file`" is locked in $script:privateMarker mode by host having mac address [00:50:56:aa:bb:cc]"
@@ -704,12 +711,12 @@ function Register-VmFileLockTest {
 
         It 'keeps a successful fallback report complete without returning raw primary errors' {
             Mock Invoke-SSHCommand {
-                if ($Command -like '*vmkfstools*') {
+                if ($Command -like '*vmfsfilelockinfo*') {
                     return [PSCustomObject]@{ ExitStatus = 1; Output = @(); Error = @($script:privateMarker) }
                 }
                 [PSCustomObject]@{
                     ExitStatus = 0
-                    Output     = @('"file" is not locked by any ESX host and is Free', $script:privateMarker)
+                    Output     = @('gen 1, mode 0, owner 00000000-00000000-0000-000000000000 mtime 1', $script:privateMarker)
                 }
             } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession -ParameterFilter { $Command -like '*.lck*' }
 
@@ -718,7 +725,98 @@ function Register-VmFileLockTest {
             $publicText | Should -Not -Match $script:privateMarker
             $global:NamedOutputs.ReportStatus | Should -Be NoLocksObserved
             $global:NamedOutputs.FailedFileCount | Should -Be 0
-            ($global:NamedOutputs.Inspections | ConvertFrom-Json | Where-Object Kind -EQ VsanObjectLock).Source | Should -Be vmfsfilelockinfo
+            ($global:NamedOutputs.Inspections | ConvertFrom-Json | Where-Object Kind -EQ VsanObjectLock).Source | Should -Be 'vmkfstools -D'
+        }
+
+        It 'accepts a completed free primary result without invoking fallback' {
+            $script:lockVm.PowerState = 'PoweredOff'
+
+            $result = @(Get-VmFileLock -VmName 'test-vm')
+
+            $result.Count | Should -Be 0
+            $global:NamedOutputs.ReportStatus | Should -Be NoLocksObserved
+            $global:NamedOutputs.FailedFileCount | Should -Be 0
+            ($global:NamedOutputs.Inspections | ConvertFrom-Json).Source | Select-Object -Unique |
+                Should -Be vmfsfilelockinfo
+            Should -Not -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management -ParameterFilter {
+                $Command -like '*vmkfstools -D*'
+            }
+        }
+
+        It 'uses the same-file fallback after primary failure without exposing private details: <Case>' -TestCases @(
+            @{ Case = 'zero-exit U3m crash'; ExitStatus = 0; Output = 'Traceback CheckFirewallRule ValueError'; Throws = $false }
+            @{ Case = 'crash after lock evidence'; ExitStatus = 0; Output = '"file" is locked in Read-Only mode by host having mac address [00:50:56:aa:bb:cc]' + "`nTraceback CheckFirewallRule ValueError"; Throws = $false }
+            @{ Case = 'nonzero exit'; ExitStatus = 1; Output = 'command failed'; Throws = $false }
+            @{ Case = 'native timeout'; ExitStatus = 137; Output = ''; Throws = $false }
+            @{ Case = 'unrecognized output'; ExitStatus = 0; Output = 'unexpected format'; Throws = $false }
+            @{ Case = 'SSH timeout'; ExitStatus = 0; Output = ''; Throws = $true }
+        ) {
+            param($ExitStatus, $Output, $Throws)
+            $script:primaryFailure = @{ ExitStatus = $ExitStatus; Output = $Output; Throws = $Throws }
+            $script:lockToolCalls = [System.Collections.Generic.List[string]]::new()
+            Mock Invoke-SSHCommand {
+                $script:lockToolCalls.Add($Command)
+                if ($Command -like '*vmfsfilelockinfo*') {
+                    if ($script:primaryFailure.Throws) {
+                        throw [TimeoutException]::new($script:privateMarker)
+                    }
+                    return [PSCustomObject]@{
+                        ExitStatus = $script:primaryFailure.ExitStatus
+                        Output = @($script:primaryFailure.Output)
+                        Error = @($script:privateMarker)
+                    }
+                }
+                [PSCustomObject]@{
+                    ExitStatus = 0
+                    Output = @(
+                        'gen 1, mode 2, owner 00000000-00000000-0000-000000000000 mtime 1'
+                        'num 1 gblnum 0'
+                        'RO Owner[0] HB Offset 1 11111111-22222222-3333-005056aabbcc'
+                    )
+                }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession -ParameterFilter { $Command -like '*.lck*' }
+
+            $captured = @(Get-VmFileLock -VmName 'test-vm' -Verbose -Debug *>&1)
+
+            $script:lockToolCalls.Count | Should -Be 2
+            $script:lockToolCalls[0] | Should -Match 'vmfsfilelockinfo -p'
+            $script:lockToolCalls[1] | Should -Match 'vmkfstools -D'
+            $expectedPath = "/vmfs/volumes/diskstore/data/.$script:objectId.lck"
+            foreach ($call in $script:lockToolCalls) {
+                $call | Should -Match ([regex]::Escape($expectedPath))
+            }
+            $locks = @($global:NamedOutputs.Locks | ConvertFrom-Json)
+            $locks.Count | Should -Be 1
+            $locks[0].LockMode | Should -Be 'Read-Only'
+            $locks[0].OwnerHost | Should -Be 'esx-owner.example.test'
+            $global:NamedOutputs.ReportStatus | Should -Be LocksObserved
+            $global:NamedOutputs.FailedFileCount | Should -Be 0
+            ($global:NamedOutputs.Inspections | ConvertFrom-Json | Where-Object Kind -EQ VsanObjectLock).Source |
+                Should -Be 'vmkfstools -D'
+            $publicText = ($captured | Out-String -Width 4096) + ($global:NamedOutputs | ConvertTo-Json -Depth 5)
+            $publicText | Should -Not -Match "$script:privateMarker|Traceback|CheckFirewallRule|ValueError"
+        }
+
+        It 'keeps incomplete fallback owner lists Unknown: <Case>' -TestCases @(
+            @{ Case = 'missing owner'; Owners = 'num 1 gblnum 0' }
+            @{ Case = 'count mismatch'; Owners = "num 2 gblnum 0`nRO Owner[0] HB Offset 1 11111111-22222222-3333-005056aabbcc" }
+        ) {
+            param($Owners)
+            $script:fallbackOwners = $Owners
+            Mock Invoke-SSHCommand {
+                $output = if ($Command -like '*vmfsfilelockinfo*') { 'unexpected format' } else {
+                    "gen 1, mode 2, owner 00000000-00000000-0000-000000000000 mtime 1`n$script:fallbackOwners"
+                }
+                [PSCustomObject]@{ ExitStatus = 0; Output = @($output) }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession -ParameterFilter { $Command -like '*.lck*' }
+
+            $result = @(Get-VmFileLock -VmName 'test-vm' -WarningAction SilentlyContinue)
+
+            $result.Count | Should -Be 0
+            $global:NamedOutputs.ReportStatus | Should -Be Incomplete
+            $global:NamedOutputs.FailedFileCount | Should -Be 1
+            ($global:NamedOutputs.Inspections | ConvertFrom-Json | Where-Object Kind -EQ VsanObjectLock).Status |
+                Should -Be Unknown
         }
 
         It 'rejects unsupported datastores before issuing native commands' {

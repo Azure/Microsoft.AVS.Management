@@ -1560,7 +1560,7 @@ function Get-VmFileLock {
         sessions. Discovers current disk descriptors and API-exposed parents,
         follows their backing extents, and inspects actual vSAN object lock files
         or VMFS backing files as well as the registered VMX and descriptors.
-        Uses vmkfstools -D, with vmfsfilelockinfo as a fallback, and maps owner
+        Uses vmfsfilelockinfo, with vmkfstools -D as a fallback, and maps owner
         MAC addresses to both physical and VMkernel NICs visible in vCenter.
 
         A lock on a powered-on VM can be expected. This command does not identify
@@ -1795,21 +1795,31 @@ function Get-VmFileLock {
                 throw 'The bounded lock-inspection time budget was exhausted.'
             }
             $quoted = ConvertTo-EsxiShellArgument -Value $filePath
-            $dump = Invoke-EsxiLockRead -Session $sshSession -Command ("test -f $quoted && vmkfstools -D $quoted")
-            $parsed = ConvertFrom-EsxiLockDump -Text $dump.Text -ExitStatus $dump.ExitStatus
-            if (-not $parsed) {
-                $details.Add('The primary lock check did not return usable evidence; the fallback tool was tried.')
+            $info = $null
+            try {
                 $info = Invoke-EsxiLockRead -Session $sshSession -Command ("test -f $quoted && vmfsfilelockinfo -p $quoted")
                 $parsed = ConvertFrom-EsxiLockInfo -Text $info.Text -ExitStatus $info.ExitStatus
-                if ($parsed -and $parsed.Status -eq 'Free' -and $dump.Text -match '\bgen\s+\d+,\s*mode\s+[1-3],') {
+            }
+            catch {
+                $details.Add('The primary lock check could not complete.')
+            }
+            if (-not $parsed) {
+                $details.Add('The primary lock check did not return usable evidence; the fallback tool was tried.')
+                if ($info.Text -match 'Traceback|CheckFirewallRule|ValueError') {
+                    Write-Warning "A lock-inspection tool did not complete for '$filePath'; partial output is not a completed inspection."
+                }
+                if ([DateTime]::UtcNow -gt $deadline) {
+                    throw 'The bounded lock-inspection time budget was exhausted.'
+                }
+                $dump = Invoke-EsxiLockRead -Session $sshSession -Command ("test -f $quoted && vmkfstools -D $quoted")
+                $parsed = ConvertFrom-EsxiLockDump -Text $dump.Text -ExitStatus $dump.ExitStatus
+                if ($parsed -and $parsed.Status -eq 'Free' -and
+                    $info.Text -match '(?i)is locked in .+? mode by host having mac address|\bgen\s+\d+,\s*mode\s+[1-3],') {
                     $parsed = $null
-                    $details.Add('Conflicting evidence: incomplete vmkfstools lock ownership and a free fallback result.')
+                    $details.Add('Conflicting evidence: incomplete primary lock ownership and a free fallback result.')
                 }
                 if (-not $parsed) {
                     $details.Add('The lock tools did not return a completed, recognized result. The file may be unavailable; contact Microsoft support.')
-                }
-                if ($info.Text -match 'Traceback|CheckFirewallRule|ValueError') {
-                    Write-Warning "A lock-inspection tool did not complete for '$filePath'; partial output is not a completed inspection."
                 }
             }
         }
