@@ -104,6 +104,7 @@ function Register-VmFileLockTest {
                 }
             }
             $script:objectId = '22222222-2222-2222-2222-222222222222'
+            $script:privateMarker = 'SYNTHETIC-PRIVATE-DETAIL'
             Mock Get-VM { $script:lockVm } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
             Mock Get-HardDisk { $script:lockDisk } -ModuleName Microsoft.AVS.Management -RemoveParameterType VM
             Mock Get-Datastore {
@@ -463,7 +464,8 @@ function Register-VmFileLockTest {
             $result = @(Get-VmFileLock -VmName 'test-vm' -WarningAction SilentlyContinue)
             $result.Count | Should -Be 0
             $global:NamedOutputs.FailedFileCount | Should -Be 1
-            $global:NamedOutputs.Inspections | Should -Match 'CheckFirewallRule'
+            $global:NamedOutputs.Inspections | Should -Not -Match 'CheckFirewallRule|Traceback|ValueError'
+            $global:NamedOutputs.Inspections | Should -Match 'did not return a completed, recognized result'
         }
 
         It 'does not override an incomplete owner list with a contradictory free fallback' {
@@ -502,14 +504,221 @@ function Register-VmFileLockTest {
             $global:NamedOutputs.Inspections | Should -Match 'API did not expose its parent'
         }
 
-        It 'preserves actionable descriptor command failure details' {
+        It 'replaces raw descriptor command failures with customer guidance' {
             Mock Invoke-SSHCommand {
                 [PSCustomObject]@{ ExitStatus = 127; Output = @(); Error = @("timeout: can't execute '20': No such file or directory") }
             } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession -ParameterFilter { $Command -like '*head -c*' }
             Get-VmFileLock -VmName 'test-vm' -WarningAction SilentlyContinue | Out-Null
             $discovery = $global:NamedOutputs.Inspections | ConvertFrom-Json | Where-Object Kind -EQ Discovery
             $discovery.Status | Should -Be Unknown
-            $discovery.Detail | Should -Match "exit 127.*can't execute '20'"
+            $discovery.Detail | Should -Match 'descriptor could not be read'
+            $discovery.Detail | Should -Match 'contact Microsoft support'
+            $discovery.Detail | Should -Not -Match "exit 127|can't execute|timeout:"
+        }
+
+        It 'explains the customer result without implying automatic remediation: <Case>' -TestCases @(
+            @{ Case = 'powered-off baseline'; Mode = 'Free'; Owner = ''; Power = 'PoweredOff'; Status = 'NoLocksObserved' }
+            @{ Case = 'running VM ownership'; Mode = 'Locked'; Owner = '005056112233'; Power = 'PoweredOn'; Status = 'LocksObserved' }
+            @{ Case = 'foreign ownership'; Mode = 'Locked'; Owner = '005056aabbcc'; Power = 'PoweredOn'; Status = 'LocksObserved' }
+            @{ Case = 'unresolved owner'; Mode = 'Locked'; Owner = '005056445566'; Power = 'PoweredOn'; Status = 'Incomplete' }
+            @{ Case = 'ambiguous owner'; Mode = 'Ambiguous'; Owner = '005056112233'; Power = 'PoweredOn'; Status = 'Incomplete' }
+            @{ Case = 'missing file'; Mode = 'Missing'; Owner = ''; Power = 'PoweredOn'; Status = 'Incomplete' }
+            @{ Case = 'SSH timeout'; Mode = 'Timeout'; Owner = ''; Power = 'PoweredOn'; Status = 'Incomplete' }
+            @{ Case = 'tool crash'; Mode = 'Crash'; Owner = ''; Power = 'PoweredOn'; Status = 'Incomplete' }
+        ) {
+            param($Mode, $Owner, $Power, $Status)
+            $script:customerMode = $Mode
+            $script:customerOwner = $Owner
+            $script:lockVm.PowerState = $Power
+            Mock Get-VMHostNetworkAdapter {
+                if ($script:customerMode -eq 'Ambiguous' -or $VMHost.Name -eq 'esx-vm.example.test') {
+                    [PSCustomObject]@{ Mac = '00:50:56:11:22:33' }
+                }
+                elseif ($Physical) {
+                    [PSCustomObject]@{ Mac = '00:50:56:aa:bb:cc' }
+                }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType VMHost, Server
+            Mock Invoke-SSHCommand {
+                if ($script:customerMode -eq 'Timeout') {
+                    throw [TimeoutException]::new($script:privateMarker)
+                }
+                if ($script:customerMode -eq 'Missing') {
+                    return [PSCustomObject]@{ ExitStatus = 1; Output = @(); Error = @($script:privateMarker) }
+                }
+                $output = switch ($script:customerMode) {
+                    'Free' { 'gen 1, mode 0, owner 00000000-00000000-0000-000000000000 mtime 1' }
+                    'Crash' { "Traceback: CheckFirewallRule ValueError $script:privateMarker" }
+                    default { "gen 1, mode 1, owner 11111111-22222222-3333-$script:customerOwner mtime 1" }
+                }
+                [PSCustomObject]@{ ExitStatus = 0; Output = @($output); Error = @() }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession -ParameterFilter { $Command -like '*.lck*' }
+
+            $result = @(Get-VmFileLock -VmName 'test-vm' -WarningAction SilentlyContinue 6>$null)
+
+            $global:NamedOutputs.ReportStatus | Should -BeExactly $Status
+            $global:NamedOutputs.Summary | Should -Match "VM 'test-vm'"
+            $global:NamedOutputs.Summary | Should -Match $Power
+            $global:NamedOutputs.Summary | Should -Match 'registered host'
+            $global:NamedOutputs.NextStep | Should -Match 'Microsoft support'
+            ($global:NamedOutputs | ConvertTo-Json -Depth 5) | Should -Not -Match $script:privateMarker
+            if ($Status -eq 'NoLocksObserved') {
+                $result.Count | Should -Be 0
+                $global:NamedOutputs.Summary | Should -Match 'does not prove that no lock exists'
+                $global:NamedOutputs.NextStep | Should -Match 'No remediation was performed'
+            }
+            elseif ($Status -eq 'LocksObserved') {
+                $result.Count | Should -Be 1
+                $global:NamedOutputs.Summary | Should -Match 'Locks on a running VM can be normal'
+                $global:NamedOutputs.Summary | Should -Match 'does not identify the holding VM or process'
+                $global:NamedOutputs.NextStep | Should -Match 'Do not clear locks'
+            }
+            else {
+                $global:NamedOutputs.Summary | Should -Match 'Unknown is not Free'
+                $global:NamedOutputs.NextStep | Should -Match 'execution ID'
+                if ($Mode -in 'Missing', 'Timeout', 'Crash') {
+                    $global:NamedOutputs.FailedFileCount | Should -Be 1
+                }
+                else {
+                    $result.Count | Should -Be 1
+                    $global:NamedOutputs.FailedFileCount | Should -Be 0
+                }
+            }
+        }
+
+        It 'returns only documented customer fields and suppresses dependency chatter on every stream' {
+            $global:DefaultVIServer | Add-Member -NotePropertyName Credential -NotePropertyValue $script:privateMarker
+            $global:SSH_Sessions['esx-vm.example.test'].Value = [PSCustomObject]@{ SessionToken = $script:privateMarker }
+            Mock Invoke-SSHCommand {
+                Write-Warning $script:privateMarker
+                Write-Verbose $script:privateMarker -Verbose
+                Write-Debug $script:privateMarker -Debug
+                Write-Information $script:privateMarker -InformationAction Continue
+                Write-Host $script:privateMarker
+                $output = if ($Command -like '*head -c*') {
+                    "RW 2097152 VMFS `"Actual-Extent-flat.vmdk`"`n# $script:privateMarker"
+                }
+                elseif ($Command -like '*.vmx*') {
+                    "gen 1, mode 1, owner 11111111-22222222-3333-005056aabbcc mtime 1`n$script:privateMarker"
+                }
+                else {
+                    "gen 1, mode 0, owner 00000000-00000000-0000-000000000000 mtime 1`n$script:privateMarker"
+                }
+                [PSCustomObject]@{ ExitStatus = 0; Output = @($output); Error = @(); Session = $script:privateMarker }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession
+
+            $captured = @(Get-VmFileLock -VmName 'test-vm' -Verbose -Debug *>&1)
+            $publicText = ($captured | Out-String -Width 4096) + ($global:NamedOutputs | ConvertTo-Json -Depth 5)
+            $publicText | Should -Not -Match $script:privateMarker
+            $publicText | Should -Match 'Locks on a running VM can be normal'
+            ($global:NamedOutputs.Keys | Sort-Object) -join ',' | Should -BeExactly 'FailedFileCount,InspectedFileCount,Inspections,Locks,NextStep,ReportStatus,Summary'
+            $locks = @($global:NamedOutputs.Locks | ConvertFrom-Json)
+            $locks.Count | Should -Be 1
+            ($locks[0].PSObject.Properties.Name | Sort-Object) -join ',' | Should -BeExactly 'FileKind,FilePath,LockMode,OwnerHost,OwnerMac,PowerState,RegisteredHost,VmName'
+            foreach ($inspection in ($global:NamedOutputs.Inspections | ConvertFrom-Json)) {
+                ($inspection.PSObject.Properties.Name | Sort-Object) -join ',' | Should -BeExactly 'Detail,FilePath,Kind,Source,Status'
+            }
+        }
+
+        It 'does not expose dependency failures or stream messages: <Dependency>' -TestCases @(
+            @{ Dependency = 'VM lookup' }
+            @{ Dependency = 'datastore lookup' }
+            @{ Dependency = 'disk lookup' }
+            @{ Dependency = 'host lookup' }
+            @{ Dependency = 'NIC lookup' }
+            @{ Dependency = 'SSH command' }
+        ) {
+            param($Dependency)
+            $failure = {
+                Write-Warning $script:privateMarker
+                Write-Verbose $script:privateMarker -Verbose
+                Write-Debug $script:privateMarker -Debug
+                Write-Information $script:privateMarker -InformationAction Continue
+                Write-Host $script:privateMarker
+                throw $script:privateMarker
+            }
+            switch ($Dependency) {
+                'VM lookup' { Mock Get-VM $failure -ModuleName Microsoft.AVS.Management -RemoveParameterType Server }
+                'datastore lookup' { Mock Get-Datastore $failure -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server }
+                'disk lookup' { Mock Get-HardDisk $failure -ModuleName Microsoft.AVS.Management -RemoveParameterType VM }
+                'host lookup' { Mock Get-VMHost $failure -ModuleName Microsoft.AVS.Management }
+                'NIC lookup' {
+                    Mock Get-VMHost { [PSCustomObject]@{ Name = $script:privateMarker } } -ModuleName Microsoft.AVS.Management
+                    Mock Get-VMHostNetworkAdapter $failure -ModuleName Microsoft.AVS.Management -RemoveParameterType VMHost, Server
+                }
+                'SSH command' { Mock Invoke-SSHCommand $failure -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession }
+            }
+            $captured = [System.Collections.Generic.List[object]]::new()
+            $caught = $null
+            try {
+                Get-VmFileLock -VmName 'test-vm' -Verbose -Debug *>&1 | ForEach-Object { $captured.Add($_) }
+            }
+            catch {
+                $caught = $_
+                $captured.Add($_)
+            }
+
+            $publicText = ($captured | Out-String -Width 4096) + ($global:NamedOutputs | ConvertTo-Json -Depth 5)
+            $publicText | Should -Not -Match $script:privateMarker
+            if ($Dependency -eq 'NIC lookup') {
+                $caught | Should -BeNullOrEmpty
+                $publicText | Should -Match 'Lock owners may be unresolved'
+            }
+            else {
+                $caught | Should -Not -BeNullOrEmpty
+                $caught.Exception.Message | Should -Match 'Microsoft support'
+                $global:NamedOutputs.Count | Should -Be 0
+            }
+        }
+
+        It 'does not expose descriptor transport errors in any customer stream' {
+            Mock Invoke-SSHCommand {
+                Write-Warning $script:privateMarker
+                Write-Verbose $script:privateMarker -Verbose
+                Write-Debug $script:privateMarker -Debug
+                Write-Information $script:privateMarker -InformationAction Continue
+                Write-Host $script:privateMarker
+                throw $script:privateMarker
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession -ParameterFilter { $Command -like '*head -c*' }
+
+            $captured = @(Get-VmFileLock -VmName 'test-vm' -Verbose -Debug *>&1)
+            $publicText = ($captured | Out-String -Width 4096) + ($global:NamedOutputs | ConvertTo-Json -Depth 5)
+            $publicText | Should -Not -Match $script:privateMarker
+            $global:NamedOutputs.ReportStatus | Should -Be Incomplete
+            $publicText | Should -Match 'descriptor could not be read'
+        }
+
+        It 'does not return an unrecognized fallback mode as customer data' {
+            Mock Invoke-SSHCommand {
+                $output = if ($Command -like '*vmkfstools*') { 'unrecognized dump' } else {
+                    "`"file`" is locked in $script:privateMarker mode by host having mac address [00:50:56:aa:bb:cc]"
+                }
+                [PSCustomObject]@{ ExitStatus = 0; Output = @($output) }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession -ParameterFilter { $Command -like '*.lck*' }
+
+            $captured = @(Get-VmFileLock -VmName 'test-vm' -Verbose -Debug *>&1)
+            $publicText = ($captured | Out-String -Width 4096) + ($global:NamedOutputs | ConvertTo-Json -Depth 5)
+            $publicText | Should -Not -Match $script:privateMarker
+            $global:NamedOutputs.ReportStatus | Should -Be Incomplete
+            $global:NamedOutputs.FailedFileCount | Should -Be 1
+        }
+
+        It 'keeps a successful fallback report complete without returning raw primary errors' {
+            Mock Invoke-SSHCommand {
+                if ($Command -like '*vmkfstools*') {
+                    return [PSCustomObject]@{ ExitStatus = 1; Output = @(); Error = @($script:privateMarker) }
+                }
+                [PSCustomObject]@{
+                    ExitStatus = 0
+                    Output     = @('"file" is not locked by any ESX host and is Free', $script:privateMarker)
+                }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession -ParameterFilter { $Command -like '*.lck*' }
+
+            $captured = @(Get-VmFileLock -VmName 'test-vm' -Verbose -Debug *>&1)
+            $publicText = ($captured | Out-String -Width 4096) + ($global:NamedOutputs | ConvertTo-Json -Depth 5)
+            $publicText | Should -Not -Match $script:privateMarker
+            $global:NamedOutputs.ReportStatus | Should -Be NoLocksObserved
+            $global:NamedOutputs.FailedFileCount | Should -Be 0
+            ($global:NamedOutputs.Inspections | ConvertFrom-Json | Where-Object Kind -EQ VsanObjectLock).Source | Should -Be vmfsfilelockinfo
         }
 
         It 'rejects unsupported datastores before issuing native commands' {
