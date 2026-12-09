@@ -34,9 +34,16 @@ function New-AVSVILogout {
         [System.Management.Automation.CommandInfo]$DisconnectCommand
     )
 
+    $state = @{ Completed = $false }
     # Keep login credentials out of the closure's captured local scope.
     {
-        & $DisconnectCommand -Server $Session -Confirm:$false -ErrorAction Stop | Out-Null
+        if ($state.Completed) {
+            return
+        }
+        if ($Session.IsConnected -eq $true) {
+            & $DisconnectCommand -Server $Session -Confirm:$false -ErrorAction Stop | Out-Null
+        }
+        $state.Completed = $true
     }.GetNewClosure()
 }
 

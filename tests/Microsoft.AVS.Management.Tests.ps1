@@ -1485,7 +1485,9 @@ function Register-ManagementLoginTest {
                         Write-Error 'Fixture VI logout failed'
                         return
                     }
-                    $Server.IsConnected = $false
+                    if (-not $script:disconnectKeepsConnection) {
+                        $Server.IsConnected = $false
+                    }
                     'provider-logout-output'
                 }
             }
@@ -1548,7 +1550,10 @@ function Register-ManagementLoginTest {
 
     BeforeEach {
         $global:P1LoginCalls.Clear()
-        & $script:externalProvider { $script:disconnectFailure = $false }
+        & $script:externalProvider {
+            $script:disconnectFailure = $false
+            $script:disconnectKeepsConnection = $false
+        }
         $global:DefaultVIServer = $null
         $global:DefaultVIServers = @()
         $global:MOB_Connection = 'previous-mob'
@@ -1723,6 +1728,35 @@ function Register-ManagementLoginTest {
         $call.Parameters.ErrorAction | Should -Be 'Stop'
     }
 
+    It 'makes repeated successful logout a no-op when IsConnected remains <KeepsConnection>' -ForEach @(
+        @{ KeepsConnection = $false }
+        @{ KeepsConnection = $true }
+    ) {
+        & $script:externalProvider { param($keep) $script:disconnectKeepsConnection = $keep } $KeepsConnection
+        $logout = Connect-VC @script:inputs
+        $owned = $global:DefaultVIServer
+
+        @(& $logout) | Should -BeNullOrEmpty
+        @(& $logout) | Should -BeNullOrEmpty
+
+        @($global:P1LoginCalls | Where-Object Name -eq Logout).Count | Should -Be 1
+        $owned.IsConnected | Should -Be $KeepsConnection
+    }
+
+    It 'completes logout without disconnecting an already-closed session' {
+        $logout = Connect-VC @script:inputs
+        $owned = $global:DefaultVIServer
+        $owned.IsConnected = $false
+
+        @(& $logout) | Should -BeNullOrEmpty
+        @(& $logout) | Should -BeNullOrEmpty
+        @($global:P1LoginCalls | Where-Object Name -eq Logout).Count | Should -Be 0
+
+        $owned.IsConnected = $true
+        @(& $logout) | Should -BeNullOrEmpty
+        @($global:P1LoginCalls | Where-Object Name -eq Logout).Count | Should -Be 0
+    }
+
     It 'keeps separate logout closures bound to their own VI sessions' {
         $firstLogout = Connect-VC @script:inputs
         $first = $global:DefaultVIServer
@@ -1730,6 +1764,7 @@ function Register-ManagementLoginTest {
         $secondLogout = Connect-VC @script:inputs
         $second = $global:DefaultVIServer
 
+        & $firstLogout
         & $firstLogout
         $first.IsConnected | Should -BeFalse
         $second.IsConnected | Should -BeTrue
@@ -1749,10 +1784,18 @@ function Register-ManagementLoginTest {
         $global:P1LoginCalls.Count | Should -Be 0
     }
 
-    It 'propagates VI logout failures for the agent to handle' {
+    It 'propagates VI logout failures and allows a later retry' {
         $logout = Connect-VC @script:inputs
         & $script:externalProvider { $script:disconnectFailure = $true }
         { & $logout } | Should -Throw '*Fixture VI logout failed*'
+
+        & $script:externalProvider {
+            $script:disconnectFailure = $false
+            $script:disconnectKeepsConnection = $true
+        }
+        @(& $logout) | Should -BeNullOrEmpty
+        @(& $logout) | Should -BeNullOrEmpty
+        @($global:P1LoginCalls | Where-Object Name -eq Logout).Count | Should -Be 2
     }
 
     It 'forwards VI cleanup through SSH initialization without opening lazy transports' {
