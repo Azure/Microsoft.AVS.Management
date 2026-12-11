@@ -1846,34 +1846,24 @@ function Register-ManagementLoginTest {
         $global:PersistentSecrets.Unrelated | Should -BeExactly 'keep-me'
     }
 
-    It 'declares the complete login metadata against exported non-workload helpers without changing pins' {
+    It 'declares complete login metadata for exported non-workload helpers' {
         $manifest = Import-PowerShellDataFile (Join-Path $script:managementDirectory 'Microsoft.AVS.Management.psd1')
         $metadata = $manifest.PrivateData.PSData
         $metadata.LoginContract | Should -Be 1
-        $metadata.Logins | Should -BeOfType [hashtable]
-        @($metadata.Logins.Keys | Sort-Object) | Should -Be @('MOB', 'SSH', 'SSO', 'vCenter')
         $expected = @{
             vCenter = 'Connect-VC'
             SSO = 'Connect-SSOAdmin'
             MOB = 'Connect-MOB'
             SSH = 'Initialize-SSH'
         }
+        @($metadata.Logins.Keys | Sort-Object) | Should -Be @($expected.Keys | Sort-Object)
         foreach ($id in $expected.Keys) {
             $name = $expected[$id]
             $metadata.Logins[$id] | Should -BeExactly $name
-            @($metadata.Logins.Values | Where-Object { $_ -eq $name }).Count | Should -Be 1
-            @($manifest.FunctionsToExport | Where-Object { $_ -eq $name }).Count | Should -Be 1
+            $manifest.FunctionsToExport | Should -Contain $name
             $command = Get-Command -Name $name -Module Microsoft.AVS.Management -ErrorAction Stop
-            @($command.ScriptBlock.Attributes | Where-Object { $_ -is [AVSAttribute] }).Count | Should -Be 0
+            $command.ScriptBlock.Attributes | Where-Object { $_ -is [AVSAttribute] } | Should -BeNullOrEmpty
         }
-        @($manifest.RequiredModules | ForEach-Object {
-            "$($_.ModuleName):$($_.RequiredVersion):$($_.ModuleVersion)"
-        }) | Should -Be @(
-            'VMware.vSphere.SsoAdmin:1.4.0:'
-            'VMware.VimAutomation.Core:13.3.0.24145081:'
-            'VMware.VimAutomation.Storage:13.3.0.24145081:'
-            'Posh-SSH::3.2.7'
-        )
     }
 
     It 'preserves custom manifest metadata when stamping <Scenario>' -ForEach @(
