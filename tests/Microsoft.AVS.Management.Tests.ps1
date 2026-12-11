@@ -1476,6 +1476,21 @@ function Register-ManagementLoginTest {
                 $global:DefaultVIServers = @($session)
                 $session
             }
+            function Disconnect-VIServer {
+                [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
+                param($Server, [switch]$Force)
+                if ($PSCmdlet.ShouldProcess($Server.Name, 'Disconnect')) {
+                    Add-LoginCall 'Logout' (@{}+$PSBoundParameters)
+                    if ($script:disconnectFailure) {
+                        Write-Error 'Fixture VI logout failed'
+                        return
+                    }
+                    if (-not $script:disconnectKeepsConnection) {
+                        $Server.IsConnected = $false
+                    }
+                    'provider-logout-output'
+                }
+            }
             function Connect-SsoAdminServer {
                 [CmdletBinding()]
                 param($Server, $User, $Password, [switch]$SkipCertificateCheck)
@@ -1500,7 +1515,7 @@ function Register-ManagementLoginTest {
                 Add-LoginCall 'SFTP' (@{}+$PSBoundParameters)
                 [pscustomobject]@{ ComputerName = $ComputerName; Transport = 'SFTP' }
             }
-            Export-ModuleMember -Function Connect-VIServer, Connect-SsoAdminServer,
+            Export-ModuleMember -Function Connect-VIServer, Disconnect-VIServer, Connect-SsoAdminServer,
                 Get-VMHost, New-SSHSession, New-SFTPSession
         }
         $script:mobProvider = New-Module -Name VMware.vSphere.SsoAdmin {
@@ -1535,6 +1550,10 @@ function Register-ManagementLoginTest {
 
     BeforeEach {
         $global:P1LoginCalls.Clear()
+        & $script:externalProvider {
+            $script:disconnectFailure = $false
+            $script:disconnectKeepsConnection = $false
+        }
         $global:DefaultVIServer = $null
         $global:DefaultVIServers = @()
         $global:MOB_Connection = 'previous-mob'
@@ -1573,13 +1592,17 @@ function Register-ManagementLoginTest {
         $global:PersistentSecrets.Unrelated | Should -BeExactly 'keep-me'
     }
 
-    It 'accepts all seven inputs without exposing successful authentication output: <Handler>' -ForEach @(
-        @{ Handler = 'Connect-VC' }
-        @{ Handler = 'Connect-SSOAdmin' }
-        @{ Handler = 'Connect-MOB' }
-        @{ Handler = 'Initialize-SSH' }
+    It 'accepts all seven inputs and emits only optional VC cleanup: <Handler>' -ForEach @(
+        @{ Handler = 'Connect-VC'; LogoutCount = 1 }
+        @{ Handler = 'Connect-SSOAdmin'; LogoutCount = 0 }
+        @{ Handler = 'Connect-MOB'; LogoutCount = 0 }
+        @{ Handler = 'Initialize-SSH'; LogoutCount = 1 }
     ) {
-        @(& $Handler @script:inputs -Verbose -InformationAction Continue *>&1) | Should -BeNullOrEmpty
+        $records = @(& $Handler @script:inputs -Verbose -InformationAction Continue *>&1)
+        $records.Count | Should -Be $LogoutCount
+        foreach ($record in $records) {
+            $record | Should -BeOfType ([scriptblock])
+        }
         $global:PersistentSecrets.Unrelated | Should -BeExactly 'keep-me'
         if ($Handler -ne 'Initialize-SSH') {
             $global:SSH_Sessions | Should -BeExactly 'previous-ssh'
@@ -1667,6 +1690,127 @@ function Register-ManagementLoginTest {
         $global:P1LoginCalls.Count | Should -Be 0
     }
 
+    It 'returns deferred logout for the owned session even after defaults and command visibility change' {
+        $result = @(Connect-VC @script:inputs)
+        $owned = $global:DefaultVIServer
+        $result.Count | Should -Be 1
+        $result[0] | Should -BeOfType ([scriptblock])
+        @($global:P1LoginCalls.Name) | Should -Be @('VI')
+        $owned.IsConnected | Should -BeTrue
+
+        $replacement = [pscustomobject]@{ Name = 'other.invalid'; Port = 443; IsConnected = $true }
+        $global:DefaultVIServer = $replacement
+        $global:DefaultVIServers = @($replacement)
+        $workload = New-Module -Name P4.Logout.Workload {
+            function Disconnect-VIServer {
+                [CmdletBinding(SupportsShouldProcess = $true)]
+                param($Server)
+                if ($PSCmdlet.ShouldProcess($Server.Name, 'Unexpected disconnect')) {
+                    throw 'Wrong disconnect command'
+                }
+            }
+            function Invoke-P4Logout([scriptblock]$Logout) { & $Logout }
+            Export-ModuleMember -Function Invoke-P4Logout
+        }
+        Import-Module $workload
+        try {
+            @(Invoke-P4Logout $result[0]) | Should -BeNullOrEmpty
+        } finally {
+            Remove-Module $workload -Force
+        }
+
+        $owned.IsConnected | Should -BeFalse
+        $replacement.IsConnected | Should -BeTrue
+        $call = $global:P1LoginCalls | Where-Object Name -eq Logout
+        [object]::ReferenceEquals($call.Parameters.Server, $owned) | Should -BeTrue
+        $call.Parameters.Force | Should -Not -BeTrue
+        $call.Parameters.Confirm | Should -BeFalse
+        $call.Parameters.ErrorAction | Should -Be 'Stop'
+    }
+
+    It 'makes repeated successful logout a no-op when IsConnected remains <KeepsConnection>' -ForEach @(
+        @{ KeepsConnection = $false }
+        @{ KeepsConnection = $true }
+    ) {
+        & $script:externalProvider { param($keep) $script:disconnectKeepsConnection = $keep } $KeepsConnection
+        $logout = Connect-VC @script:inputs
+        $owned = $global:DefaultVIServer
+
+        @(& $logout) | Should -BeNullOrEmpty
+        @(& $logout) | Should -BeNullOrEmpty
+
+        @($global:P1LoginCalls | Where-Object Name -eq Logout).Count | Should -Be 1
+        $owned.IsConnected | Should -Be $KeepsConnection
+    }
+
+    It 'completes logout without disconnecting an already-closed session' {
+        $logout = Connect-VC @script:inputs
+        $owned = $global:DefaultVIServer
+        $owned.IsConnected = $false
+
+        @(& $logout) | Should -BeNullOrEmpty
+        @(& $logout) | Should -BeNullOrEmpty
+        @($global:P1LoginCalls | Where-Object Name -eq Logout).Count | Should -Be 0
+
+        $owned.IsConnected = $true
+        @(& $logout) | Should -BeNullOrEmpty
+        @($global:P1LoginCalls | Where-Object Name -eq Logout).Count | Should -Be 0
+    }
+
+    It 'keeps separate logout closures bound to their own VI sessions' {
+        $firstLogout = Connect-VC @script:inputs
+        $first = $global:DefaultVIServer
+        $global:DefaultVIServer = $null
+        $secondLogout = Connect-VC @script:inputs
+        $second = $global:DefaultVIServer
+
+        & $firstLogout
+        & $firstLogout
+        $first.IsConnected | Should -BeFalse
+        $second.IsConnected | Should -BeTrue
+        & $secondLogout
+        $second.IsConnected | Should -BeFalse
+        @($global:P1LoginCalls | Where-Object Name -eq Logout).Count | Should -Be 2
+    }
+
+    It 'does not return cleanup when the VI provider fails to connect' {
+        Mock Connect-VIServer { throw 'Fixture VI login failed' } -ModuleName Microsoft.AVS.Management
+        $records = [System.Collections.Generic.List[object]]::new()
+        {
+            Connect-VC @script:inputs | ForEach-Object { $records.Add($_) }
+        } | Should -Throw '*Fixture VI login failed*'
+        $records.Count | Should -Be 0
+        $global:DefaultVIServer | Should -BeNullOrEmpty
+        $global:P1LoginCalls.Count | Should -Be 0
+    }
+
+    It 'propagates VI logout failures and allows a later retry' {
+        $logout = Connect-VC @script:inputs
+        & $script:externalProvider { $script:disconnectFailure = $true }
+        { & $logout } | Should -Throw '*Fixture VI logout failed*'
+
+        & $script:externalProvider {
+            $script:disconnectFailure = $false
+            $script:disconnectKeepsConnection = $true
+        }
+        @(& $logout) | Should -BeNullOrEmpty
+        @(& $logout) | Should -BeNullOrEmpty
+        @($global:P1LoginCalls | Where-Object Name -eq Logout).Count | Should -Be 2
+    }
+
+    It 'forwards VI cleanup through SSH initialization without opening lazy transports' {
+        $result = @(Initialize-SSH @script:inputs)
+        $owned = $global:DefaultVIServer
+        $result.Count | Should -Be 1
+        $result[0] | Should -BeOfType ([scriptblock])
+        @($global:P1LoginCalls.Name) | Should -Be @('VI', 'Hosts')
+        @(& $result[0]) | Should -BeNullOrEmpty
+        $owned.IsConnected | Should -BeFalse
+        @($global:P1LoginCalls.Name) | Should -Be @('VI', 'Hosts', 'Logout')
+        $global:SSH_Sessions['VC'].IsValueCreated | Should -BeFalse
+        $global:SFTP_Sessions['esx-01'].IsValueCreated | Should -BeFalse
+    }
+
     It 'initializes SSH discovery from an active VI session without a credential' {
         $session = [pscustomobject]@{
             Name = 'vc.invalid'; Port = 8443; IsConnected = $true
@@ -1687,8 +1831,11 @@ function Register-ManagementLoginTest {
         @{ First = 'Connect-VC'; Second = 'Initialize-SSH' }
         @{ First = 'Initialize-SSH'; Second = 'Connect-VC' }
     ) {
-        & $First @script:inputs
-        & $Second @script:inputs
+        $firstResult = @(& $First @script:inputs)
+        $secondResult = @(& $Second @script:inputs)
+        $firstResult.Count | Should -Be 1
+        $firstResult[0] | Should -BeOfType ([scriptblock])
+        $secondResult.Count | Should -Be 0
         @($global:P1LoginCalls.Name) | Should -Be @('VI', 'Hosts')
     }
 

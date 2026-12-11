@@ -22,10 +22,38 @@ function Get-AVSLoginEndpoint {
     [pscustomobject]@{ Server = $parts[0]; Port = $port }
 }
 
+function New-AVSVILogout {
+    <#
+    .SYNOPSIS
+        Creates deferred VI logout without retaining login credentials.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Creates a deferred block without changing session state.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Both parameters are captured by the returned logout closure.')]
+    param(
+        [object]$Session,
+        [System.Management.Automation.CommandInfo]$DisconnectCommand
+    )
+
+    $state = @{ Completed = $false }
+    # Keep login credentials out of the closure's captured local scope.
+    {
+        if ($state.Completed) {
+            return
+        }
+        if ($Session.IsConnected -eq $true) {
+            & $DisconnectCommand -Server $Session -Confirm:$false -ErrorAction Stop | Out-Null
+        }
+        $state.Completed = $true
+    }.GetNewClosure()
+}
+
 function Connect-VC {
     <#
     .SYNOPSIS
         Establishes the platform VI session unless the same target is already connected.
+    .OUTPUTS
+        System.Management.Automation.ScriptBlock
+        Returns logout for a newly created VI session, or nothing when reusing an existing session.
     .PARAMETER Server
         vCenter host, optionally followed by a colon and port.
     .PARAMETER Credential
@@ -67,7 +95,9 @@ function Connect-VC {
         throw 'Credential is required for Connect-VC.'
     }
 
-    Connect-VIServer -Server $endpoint.Server -Port $endpoint.Port -Credential $Credential -Force -ErrorAction Stop | Out-Null
+    $disconnectCommand = Get-Command Disconnect-VIServer -ErrorAction Stop
+    $session = Connect-VIServer -Server $endpoint.Server -Port $endpoint.Port -Credential $Credential -Force -ErrorAction Stop
+    New-AVSVILogout -Session $session -DisconnectCommand $disconnectCommand
 }
 
 function Connect-SSOAdmin {
@@ -165,6 +195,9 @@ function Initialize-SSH {
     <#
     .SYNOPSIS
         Prepares lazy platform SSH and SFTP sessions after ensuring the VI prerequisite.
+    .OUTPUTS
+        System.Management.Automation.ScriptBlock
+        Forwards logout when Connect-VC creates the prerequisite VI session.
     .PARAMETER Server
         vCenter host, optionally followed by a colon and port.
     .PARAMETER Credential
