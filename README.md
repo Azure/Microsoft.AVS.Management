@@ -41,7 +41,13 @@ A CloudAdmin vSAN sequence using the current tool order completed the powered-on
 
 Both CloudAdmin scenarios used the lab account for vCenter and separately authorised privileged ESXi SSH. They do not establish CloudAdmin-only ESXi access or production AVS CloudAdmin role equivalence. The tests loaded the script module directly; full manifest dependency loading and actual AVS Run Command integration remain unverified.
 
-Lock creation, test-attachment release and consolidation were separate, explicitly approved lab operations, never actions performed by `Get-VmFileLock`. NFS implementation and validation, production privilege-boundary review, human readability review and actual non-production AVS Run Command presentation remain pending. Test infrastructure teardown is not complete. These observations are not exhaustive datastore coverage or platform end-to-end certification. Contact Microsoft support for Unknown results, unresolved holders or supported corrective action; do not delete VMDKs or clear locks based only on this report.
+### NFS hot-add harness validation
+
+On 2026-12-14, the Pod 4 lab harness completed hot-add scenarios A and B on NFS 3 and NFS 4.1 using a dedicated target and proxy. In scenario A, powering on the target while the proxy held its base disk failed; power-on succeeded after release. In scenario B, snapshot removal completed while held, but consolidation failed; after release, consolidation succeeded and the target finished with zero snapshots and no consolidation pending.
+
+The NFS 3 blocked operations reported `FileLocked`; NFS 4.1 reported `110 (Connection timed out)`, which is not by itself proof of a lock fault. The NFS 3 inspection showed a `.lck` file and an open target VMDK on the proxy host, which are holder indicators rather than definitive lock ownership. NFS 4.1 uses share reservations instead of the NFS 3 `.lck` mechanism. `vmfsfilelockinfo`/`vmkfstools -D` returned `Inappropriate ioctl for device` on the NFS files. These runs validate the lab harness scenarios only; they do not validate `Get-VmFileLock`, its NFS support, or AVS Run Command behavior.
+
+Lock creation, test-attachment release and consolidation were separate, explicitly approved lab operations, never actions performed by `Get-VmFileLock`. NFS support in `Get-VmFileLock` and its diagnostic validation, production privilege-boundary review, human readability review and actual non-production AVS Run Command presentation remain pending. Test infrastructure teardown is not complete. These observations are not exhaustive datastore coverage or platform end-to-end certification. Contact Microsoft support for Unknown results, unresolved holders or supported corrective action; do not delete VMDKs or clear locks based only on this report.
 
 ## Contributing
 
