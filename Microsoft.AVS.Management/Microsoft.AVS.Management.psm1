@@ -1551,6 +1551,314 @@ function Resolve-EsxiExtentPath {
     ($Descriptor -replace '[^/]+$', '') + $Extent
 }
 
+function Get-NfsOpenFileEvidence {
+    <#
+    .SYNOPSIS
+        Collects bounded possible open-file matches from available host sessions.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$VmxPath,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$Descriptors,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Hosts,
+        [Parameter(Mandatory = $true)][bool]$HostInventoryAvailable,
+        [Parameter(Mandatory = $true)][string]$RegisteredHost,
+        [Parameter(Mandatory = $true)]$Sessions
+    )
+
+    $files = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $files.Add($VmxPath) | Out-Null
+    $openFiles = [System.Collections.Generic.List[object]]::new()
+    $checks = [System.Collections.Generic.List[object]]::new()
+    $keys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $deadline = [DateTime]::UtcNow.AddMinutes(5)
+    $hostNames = @($Hosts | ForEach-Object { [string]$_.Name } | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $HostInventoryAvailable -or $hostNames.Count -ne $Hosts.Count -or
+        $hostNames.Count -eq 0 -or $hostNames.Count -gt 32 -or $Descriptors.Count -gt 128) {
+        $checks.Add([PSCustomObject]@{ Host = 'Unavailable'; Status = 'Unknown'; Detail = 'Host inventory or target limits prevented the open-file lookup.' })
+        return @{ Files = $openFiles.ToArray(); Checks = $checks.ToArray() }
+    }
+
+    foreach ($descriptor in $Descriptors) {
+        try { $files.Add((ConvertTo-EsxiFilePath -DatastorePath $descriptor)) | Out-Null }
+        catch { }
+    }
+    $registeredSession = $null
+    try {
+        if ($RegisteredHost -notin $hostNames -or -not $Sessions.ContainsKey($RegisteredHost)) { throw 'Session unavailable.' }
+        $registeredSession = & {
+            $ErrorActionPreference = 'Stop'
+            $Sessions[$RegisteredHost].Value
+        } 3>$null 4>$null 5>$null 6>$null
+        if ($null -eq $registeredSession) { throw 'Session unavailable.' }
+    }
+    catch {
+        $checks.Add([PSCustomObject]@{ Host = $RegisteredHost; Status = 'Unknown'; Detail = 'Descriptor extent discovery could not use the registered-host session.' })
+    }
+    if ($null -ne $registeredSession) {
+        foreach ($descriptor in $Descriptors) {
+            try {
+                if ([DateTime]::UtcNow -gt $deadline) { throw 'Time limit reached.' }
+                $path = ConvertTo-EsxiFilePath -DatastorePath $descriptor
+                $read = Invoke-EsxiLockRead -Session $registeredSession -Command ('head -c 262146 ' + (ConvertTo-EsxiShellArgument -Value $path))
+                if ($read.ExitStatus -ne 0 -or [Text.Encoding]::UTF8.GetByteCount($read.Text) -gt 262144) { throw 'Descriptor unavailable.' }
+                $extentCount = 0
+                foreach ($line in @($read.Text -split '\r?\n')) {
+                    if ($line -notmatch '^\s*(RW|RDONLY|NOACCESS)\s+\d+\s+') { continue }
+                    if ($line -notmatch '^\s*(?:RW|RDONLY|NOACCESS)\s+\d+\s+(?:VMFS|VMFSSPARSE|VSANSPARSE|SESPARSE|SPARSE|FLAT)\s+"(?<Extent>[^"]+)"(?:\s+\d+)?\s*$') {
+                        throw 'Unsupported extent.'
+                    }
+                    $extent = Resolve-EsxiExtentPath -Descriptor $path -Extent $Matches.Extent
+                    if ($extent -notlike '/vmfs/volumes/*') { throw 'Unsupported extent.' }
+                    $files.Add($extent) | Out-Null
+                    if ($files.Count -gt 257) { throw 'Extent limit exceeded.' }
+                    $extentCount++
+                }
+                if ($extentCount -eq 0) { throw 'No supported extent.' }
+            }
+            catch {
+                $checks.Add([PSCustomObject]@{ Host = $RegisteredHost; Status = 'Unknown'; Detail = 'Some disk extents could not be discovered; open files may be missed.' })
+                break
+            }
+        }
+    }
+
+    foreach ($hostName in $hostNames) {
+        try {
+            if ([DateTime]::UtcNow -gt $deadline) { throw 'Time limit reached.' }
+            if (-not $Sessions.ContainsKey($hostName)) { throw 'Session unavailable.' }
+            $session = if ($hostName -eq $RegisteredHost) {
+                $registeredSession
+            }
+            else {
+                & {
+                    $ErrorActionPreference = 'Stop'
+                    $Sessions[$hostName].Value
+                } 3>$null 4>$null 5>$null 6>$null
+            }
+            if ($null -eq $session) { throw 'Session unavailable.' }
+            $marker = '__AVS_LSOF_' + [guid]::NewGuid().ToString('N') + '__'
+            $filters = foreach ($file in $files) {
+                $slash = $file.IndexOf('/', '/vmfs/volumes/'.Length)
+                if ($slash -ge 0) { '-e ' + (ConvertTo-EsxiShellArgument -Value $file.Substring($slash)) }
+            }
+            $command = '{ lsof 2>&1; code=$?; printf ' + (ConvertTo-EsxiShellArgument -Value ('\n' + $marker + ':%s\n')) +
+                ' "$code"; } | grep -F ' + ($filters -join ' ') + ' -e ' +
+                (ConvertTo-EsxiShellArgument -Value $marker) + ' | head -c 262145'
+            $command = '(' + $command + ')'
+            if ($command.Length -gt 65536) { throw 'Open-file command limit exceeded.' }
+            $result = Invoke-EsxiLockRead -Session $session -Command $command
+            $trailer = [regex]::Match($result.Text, '(?m)^' + [regex]::Escape($marker) + ':(\d+)\s*\z')
+            if ($result.ExitStatus -ne 0 -or [Text.Encoding]::UTF8.GetByteCount($result.Text) -gt 262144 -or
+                -not $trailer.Success -or $trailer.Groups[1].Value -ne '0') {
+                throw 'Open-file command failed or was truncated.'
+            }
+            $observed = 0
+            foreach ($line in @($result.Text.Substring(0, $trailer.Index) -split '\r?\n')) {
+                if ($line -notmatch '^\s*\d+\s+') { continue }
+                $match = [regex]::Match($line, '(/vmfs/volumes/[^/\r\n]+/[^\r\n]+?)\s*$')
+                if (-not $match.Success) { continue }
+                $seenPath = $match.Groups[1].Value
+                $slash = $seenPath.IndexOf('/', '/vmfs/volumes/'.Length)
+                if ($slash -lt 0) { continue }
+                $relative = $seenPath.Substring($slash + 1)
+                foreach ($file in $files) {
+                    $fileSlash = $file.IndexOf('/', '/vmfs/volumes/'.Length)
+                    if ($fileSlash -lt 0 -or $file.Substring($fileSlash + 1) -cne $relative) { continue }
+                    $key = $hostName + "`n" + $file
+                    if ($keys.Add($key)) {
+                        if ($openFiles.Count -ge 128) { throw 'Open-file result limit exceeded.' }
+                        $openFiles.Add([PSCustomObject]@{
+                                Host = $hostName; FilePath = $file
+                                Match = if ($seenPath -ceq $file) { 'ExactPath' } else { 'RelativePathOnly' }
+                                Evidence = 'Possible open file; not proof of lock ownership.'
+                            })
+                        $observed++
+                    }
+                }
+            }
+            $checks.Add([PSCustomObject]@{
+                    Host = $hostName; Status = if ($observed -gt 0) { 'PossibleMatch' } else { 'NoMatchObserved' }
+                    Detail = 'Open-file evidence does not establish lock ownership or absence.'
+                })
+        }
+        catch {
+            $checks.Add([PSCustomObject]@{ Host = $hostName; Status = 'Unknown'; Detail = 'The open-file lookup was unavailable, incomplete, or exceeded a limit.' })
+        }
+    }
+    @{ Files = $openFiles.ToArray(); Checks = $checks.ToArray() }
+}
+
+function Get-NfsVmFileLockEvidence {
+    <#
+    .SYNOPSIS
+        Finds visible VM disk attachments that may be relevant to an NFS lock.
+    .PARAMETER Vm
+        The uniquely identified target VM.
+    .PARAMETER HardDisks
+        The target VM's disks and API-exposed backing chains.
+    .PARAMETER Server
+        The existing vCenter connection.
+    .PARAMETER Datastores
+        Datastores associated with the target VM.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]$Vm,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$HardDisks,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Datastores,
+        [Parameter(Mandatory = $true)]$Server
+    )
+
+    $paths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $inspections = [System.Collections.Generic.List[object]]::new()
+    $candidates = [System.Collections.Generic.List[object]]::new()
+    $candidateKeys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $vmxPath = ConvertTo-EsxiFilePath -DatastorePath $Vm.ExtensionData.Config.Files.VmPathName
+    $inspections.Add([PSCustomObject]@{
+            FilePath = $vmxPath; Kind = 'Configuration'; Status = 'Unknown'
+            Source = 'NFS'; Detail = 'NFS lock ownership is not determined by the inventory check.'
+        })
+
+    foreach ($disk in $HardDisks) {
+        $backing = $disk.ExtensionData.Backing
+        $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $depth = 0
+        if ($null -eq $backing) {
+            $inspections.Add([PSCustomObject]@{
+                    FilePath = [string]$disk.Filename; Kind = 'Discovery'; Status = 'Unknown'
+                    Source = 'API'; Detail = 'Disk backing is unavailable.'
+                })
+        }
+        while ($null -ne $backing) {
+            $depth++
+            $descriptor = [string]$backing.FileName
+            if ($depth -gt 32 -or -not $seen.Add($descriptor)) {
+                $inspections.Add([PSCustomObject]@{
+                        FilePath = $descriptor; Kind = 'Discovery'; Status = 'Unknown'
+                        Source = 'API'; Detail = 'Cyclic or excessive backing chain.'
+                    })
+                break
+            }
+            try {
+                $path = ConvertTo-EsxiFilePath -DatastorePath $descriptor
+                if ($paths.Add($descriptor)) {
+                    if ($paths.Count -gt 128) {
+                        throw 'Too many paths.'
+                    }
+                    $inspections.Add([PSCustomObject]@{
+                            FilePath = $path; Kind = 'Descriptor'; Status = 'Unknown'
+                            Source = 'NFS'; Detail = 'An attachment does not establish NFS lock ownership.'
+                        })
+                }
+            }
+            catch {
+                $inspections.Add([PSCustomObject]@{
+                        FilePath = $descriptor; Kind = 'Discovery'; Status = 'Unknown'
+                        Source = 'API'; Detail = 'Disk backing path is unsupported, unsafe, or exceeds the target limit.'
+                    })
+                break
+            }
+            $backing = $backing.Parent
+        }
+    }
+
+    $hostInventoryAvailable = $false
+    $vmHosts = @()
+    try {
+        $vmHosts = @(Get-VMHost -Datastore $Datastores -Server $Server -ErrorAction Stop 3>$null 4>$null 5>$null 6>$null)
+        $hostInventoryAvailable = $true
+    }
+    catch { }
+    $inventoryDetail = 'Visible vCenter disk attachments are possible holders, not proof of a lock. Inventory visibility and backing chains can be incomplete.'
+    $targetId = [string]$Vm.ExtensionData.MoRef.Value
+    if ([string]::IsNullOrWhiteSpace($targetId)) {
+        $inventoryDetail = 'The target VM identity is unavailable; attachment lookup was not performed.'
+    }
+    elseif ($paths.Count -gt 128) {
+        $inventoryDetail = 'The target path limit was exceeded; attachment lookup was not performed.'
+    }
+    else {
+        try {
+            $views = @(Get-View -ViewType VirtualMachine -Property Name, Runtime.Host, Config.Hardware.Device -Server $Server -ErrorAction Stop 3>$null 4>$null 5>$null 6>$null)
+            if ($views.Count -gt 4096) {
+                throw 'Inventory limit exceeded.'
+            }
+            $hostNames = @{}
+            try {
+                if (-not $hostInventoryAvailable) { throw 'Host inventory unavailable.' }
+                foreach ($vmHost in $vmHosts) {
+                    $hostId = [string]$vmHost.ExtensionData.MoRef.Value
+                    if ($hostId) { $hostNames[$hostId] = [string]$vmHost.Name }
+                }
+            }
+            catch {
+                $inventoryDetail += ' Some host names could not be resolved.'
+            }
+            foreach ($view in $views) {
+                if ([string]$view.MoRef.Value -eq $targetId -or [string]::IsNullOrWhiteSpace([string]$view.MoRef.Value)) {
+                    continue
+                }
+                foreach ($device in @($view.Config.Hardware.Device)) {
+                    if ($null -eq $device -or $device.PSObject.TypeNames -notcontains 'VMware.Vim.VirtualDisk') {
+                        continue
+                    }
+                    $backing = $device.Backing
+                    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                    $depth = 0
+                    while ($null -ne $backing) {
+                        $depth++
+                        $descriptor = [string]$backing.FileName
+                        if ($depth -gt 32 -or -not $seen.Add($descriptor)) { break }
+                        try { $path = ConvertTo-EsxiFilePath -DatastorePath $descriptor }
+                        catch { break }
+                        if ($paths.Contains($descriptor)) {
+                            $key = [string]$view.MoRef.Value + "`n" + $path
+                            if ($candidateKeys.Add($key)) {
+                                if ($candidates.Count -ge 128) { throw 'Candidate limit exceeded.' }
+                                $hostId = [string]$view.Runtime.Host.Value
+                                $hostName = if ($hostNames.ContainsKey($hostId)) { $hostNames[$hostId] } else { 'Unresolved' }
+                                $candidates.Add([PSCustomObject]@{
+                                        VmName = [string]$view.Name; Host = $hostName; FilePath = $path
+                                        Evidence = 'vCenter disk attachment; possible holder only'
+                                    })
+                            }
+                        }
+                        $backing = $backing.Parent
+                    }
+                }
+            }
+        }
+        catch {
+            $candidates.Clear()
+            $inventoryDetail = 'The visible VM attachment lookup failed or exceeded its limit; no absence of holders can be inferred.'
+        }
+    }
+    $inspections.Add([PSCustomObject]@{
+            FilePath = $vmxPath; Kind = 'Inventory'; Status = 'Unknown'
+            Source = 'vCenter'; Detail = $inventoryDetail
+        })
+    $openEvidence = Get-NfsOpenFileEvidence -VmxPath $vmxPath -Descriptors @($paths) -Hosts $vmHosts `
+        -HostInventoryAvailable $hostInventoryAvailable -RegisteredHost $Vm.VMHost.Name -Sessions $global:SSH_Sessions
+    $inspections.Add([PSCustomObject]@{
+            FilePath = $vmxPath; Kind = 'OpenFile'; Status = 'Unknown'
+            Source = 'lsof'; Detail = 'Open files are possible indicators only; check OpenFileChecks for coverage.'
+        })
+    $summary = "VM '$($Vm.Name)': NFS lock ownership is Unknown. Found $($candidates.Count) possible holder attachment(s); absence of a match does not mean the disk is free."
+    @{
+        Locks = '[]'
+        PotentialHolders = ConvertTo-Json -InputObject $candidates.ToArray() -Depth 4 -Compress
+        OpenFiles = ConvertTo-Json -InputObject @($openEvidence.Files) -Depth 4 -Compress
+        OpenFileChecks = ConvertTo-Json -InputObject @($openEvidence.Checks) -Depth 4 -Compress
+        Inspections = ConvertTo-Json -InputObject $inspections.ToArray() -Depth 4 -Compress
+        InspectedFileCount = 0
+        FailedFileCount = $inspections.Count
+        ReportStatus = 'Incomplete'
+        Summary = $summary
+        NextStep = 'Contact Microsoft support with this report. Do not detach disks, clear locks, or delete files based only on these candidates.'
+    }
+}
+
 function Get-VmFileLock {
     <#
     .SYNOPSIS
@@ -1566,8 +1874,10 @@ function Get-VmFileLock {
         A lock on a powered-on VM can be expected. This command does not identify
         the lock-holding VM, clear locks, change power state, detach disks, restart
         services, or reboot hosts. Missing files, incomplete discovery, tool crashes
-        and unrecognized results are Unknown, not Free. NFS and other datastore
-        types are unsupported. An empty lock list is not proof of no lock.
+        and unrecognized results are Unknown, not Free. For NFS, visible vCenter
+        disk attachments and host open-file matches are possible indicators only;
+        lock ownership remains Unknown. Other datastore types are unsupported.
+        An empty lock list or candidate list is not proof of no lock.
     .PARAMETER VmName
         Exact, unique vCenter VM name. Wildcard and code-injection characters are rejected.
     .EXAMPLE
@@ -1578,7 +1888,11 @@ function Get-VmFileLock {
         LockMode, OwnerMac and OwnerHost. Unknown or duplicate host mappings are
         reported as Unresolved or Ambiguous. NamedOutputs contains Locks and
         Inspections as JSON, plus InspectedFileCount, FailedFileCount,
-        ReportStatus, Summary and NextStep. ReportStatus is Incomplete when
+        ReportStatus, Summary and NextStep. For NFS, NamedOutputs also contains
+        PotentialHolders, OpenFiles and OpenFileChecks as JSON; no confirmed lock
+        records are returned. NFS open-file lookup may initialize existing
+        platform-provided lazy SSH sessions on visible hosts.
+        ReportStatus is Incomplete when
         discovery, inspection or owner identification is incomplete; otherwise
         it is LocksObserved or NoLocksObserved. Customer messages do not include
         raw tool output, session objects or exception details.
@@ -1632,16 +1946,6 @@ function Get-VmFileLock {
     if (-not $global:SSH_Sessions.ContainsKey($registeredHost)) {
         throw "No pre-established SSH session found for ESXi host '$registeredHost'. Contact Microsoft support with the Run Command execution ID."
     }
-    try {
-        $sshSession = $global:SSH_Sessions[$registeredHost].Value
-        if ($null -eq $sshSession) {
-            throw 'The session is unavailable.'
-        }
-    }
-    catch {
-        throw "Unable to initialize the pre-established SSH session for ESXi host '$registeredHost'. Contact Microsoft support with the Run Command execution ID."
-    }
-
     $vmxPath = $vm.ExtensionData.Config.Files.VmPathName
     if ([string]::IsNullOrWhiteSpace($vmxPath)) {
         throw "The VMX path for VM '$VmName' could not be determined. Contact Microsoft support with the Run Command execution ID."
@@ -1659,14 +1963,33 @@ function Get-VmFileLock {
     catch {
         throw "Unable to retrieve datastores for VM '$VmName'. Contact Microsoft support with the Run Command execution ID."
     }
-    if ($datastores.Count -eq 0 -or @($datastores | Where-Object { $_.Type -notin 'VMFS', 'vsan' }).Count -gt 0) {
-        throw "Only VMFS and vSAN backing lock inspections are supported for VM '$VmName'. NFS and other datastore types are not an unlocked result. Contact Microsoft support for another diagnostic approach."
+    if ($datastores.Count -eq 0 -or @($datastores | Where-Object { $_.Type -notin 'VMFS', 'vsan', 'NFS', 'NFS41' }).Count -gt 0) {
+        throw "The datastore type for VM '$VmName' is unsupported or unavailable. This is not an unlocked result. Contact Microsoft support."
     }
     try {
         $hardDisks = @(Get-HardDisk -VM $vm -ErrorAction Stop 3>$null 4>$null 5>$null 6>$null)
     }
     catch {
         throw "Unable to retrieve virtual disks for VM '$VmName'. Contact Microsoft support with the Run Command execution ID."
+    }
+    if (@($datastores | Where-Object { $_.Type -in 'NFS', 'NFS41' }).Count -gt 0) {
+        $namedOutputs = Get-NfsVmFileLockEvidence -Vm $vm -HardDisks $hardDisks -Datastores $datastores -Server $global:DefaultVIServer
+        if ([System.Text.Encoding]::UTF8.GetByteCount(($namedOutputs | ConvertTo-Json -Compress)) -gt 32KB) {
+            throw "File lock results for VM '$VmName' exceed the 32 KB NamedOutputs limit. Contact Microsoft support with the Run Command execution ID."
+        }
+        Set-Variable -Name NamedOutputs -Value $namedOutputs -Scope Global
+        Write-Host $namedOutputs.Summary
+        Write-Host $namedOutputs.NextStep
+        return
+    }
+    try {
+        $sshSession = $global:SSH_Sessions[$registeredHost].Value
+        if ($null -eq $sshSession) {
+            throw 'The session is unavailable.'
+        }
+    }
+    catch {
+        throw "Unable to initialize the pre-established SSH session for ESXi host '$registeredHost'. Contact Microsoft support with the Run Command execution ID."
     }
     try {
         $vmHosts = @(Get-VMHost -Server $global:DefaultVIServer -ErrorAction Stop 3>$null 4>$null 5>$null 6>$null)

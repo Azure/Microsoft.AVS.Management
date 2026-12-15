@@ -19,7 +19,7 @@ BeforeAll {
     # Always override Get-VMHost with a stub that accepts pipeline input,
     # preventing mock failures when PowerCLI is not installed
     function global:Get-VMHost {
-        param($Name, $Location, $State, $Server,
+        param($Name, $Location, $State, $Server, $Datastore,
               [Parameter(ValueFromPipeline=$true)]$InputObject)
         process { $null }
     }
@@ -820,8 +820,288 @@ function Register-VmFileLockTest {
         }
 
         It 'rejects unsupported datastores before issuing native commands' {
+            Mock Get-Datastore { [PSCustomObject]@{ Type = 'VVOL' } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            { Get-VmFileLock -VmName 'test-vm' } | Should -Throw '*unsupported*'
+            Should -Not -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management
+        }
+
+        It 'reports visible NFS attachment candidates without claiming lock ownership: <Type>' -TestCases @(
+            @{ Type = 'NFS' }
+            @{ Type = 'NFS41' }
+        ) {
+            param($Type)
+            $script:nfsType = $Type
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
+            Mock Get-Datastore { [PSCustomObject]@{ Name = 'diskstore'; Type = $script:nfsType } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-VMHost {
+                [PSCustomObject]@{ Name = 'esx-owner.example.test'; ExtensionData = @{ MoRef = @{ Value = 'host-2' } } }
+            } -ModuleName Microsoft.AVS.Management
+            Mock Get-View {
+                [PSCustomObject]@{
+                    Name = 'proxy'; MoRef = @{ Value = 'vm-2' }; Runtime = @{ Host = @{ Value = 'host-2' } }
+                    Config = @{ Hardware = @{ Device = @(
+                        [PSCustomObject]@{
+                            PSTypeName = 'VMware.Vim.VirtualDisk'
+                            Backing = @{ FileName = '[diskstore] proxy/child.vmdk'; Parent = @{
+                                    FileName = '[diskstore] data/test-vm.vmdk'; Parent = $null
+                                } }
+                        }
+                    ) } }
+                }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+
+            $result = @(Get-VmFileLock -VmName 'test-vm')
+
+            $result.Count | Should -Be 0
+            $global:NamedOutputs.ReportStatus | Should -Be 'Incomplete'
+            $global:NamedOutputs.Locks | Should -Be '[]'
+            $global:NamedOutputs.InspectedFileCount | Should -Be 0
+            $candidate = @($global:NamedOutputs.PotentialHolders | ConvertFrom-Json)
+            $candidate.Count | Should -Be 1
+            $candidate[0].VmName | Should -BeExactly 'proxy'
+            $candidate[0].Host | Should -BeExactly 'esx-owner.example.test'
+            $candidate[0].FilePath | Should -BeExactly '/vmfs/volumes/diskstore/data/test-vm.vmdk'
+            $candidate[0].Evidence | Should -Match 'possible holder'
+            @($global:NamedOutputs.Inspections | ConvertFrom-Json | Where-Object Status -NE Unknown).Count | Should -Be 0
+            Should -Not -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management
+            Should -Invoke Get-View -ModuleName Microsoft.AVS.Management -Times 1 -Exactly -ParameterFilter {
+                $ViewType -eq 'VirtualMachine' -and $Server.Name -eq 'test-vcenter'
+            }
+        }
+
+        It 'does not match differently cased paths or the target VM itself on NFS' {
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
+            Mock Get-Datastore { [PSCustomObject]@{ Type = 'NFS41' } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-View {
+                foreach ($entry in @(
+                    @{ Id = 'vm-1'; Path = '[diskstore] data/test-vm.vmdk' }
+                    @{ Id = 'vm-2'; Path = '[diskstore] data/Test-vm.vmdk' }
+                )) {
+                    [PSCustomObject]@{
+                        Name = 'other'; MoRef = @{ Value = $entry.Id }; Runtime = @{ Host = $null }
+                        Config = @{ Hardware = @{ Device = @(
+                            [PSCustomObject]@{ PSTypeName = 'VMware.Vim.VirtualDisk'; Backing = @{ FileName = $entry.Path; Parent = $null } }
+                        ) } }
+                    }
+                }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+
+            Get-VmFileLock -VmName 'test-vm' | Out-Null
+
+            $global:NamedOutputs.PotentialHolders | Should -Be '[]'
+            $global:NamedOutputs.ReportStatus | Should -Be 'Incomplete'
+            $global:NamedOutputs.Summary | Should -Match 'does not mean the disk is free'
+        }
+
+        It 'keeps NFS inventory failures incomplete without exposing error details' {
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
             Mock Get-Datastore { [PSCustomObject]@{ Type = 'NFS' } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
-            { Get-VmFileLock -VmName 'test-vm' } | Should -Throw '*NFS*'
+            Mock Get-View { throw $script:privateMarker } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+
+            $captured = @(Get-VmFileLock -VmName 'test-vm' *>&1)
+
+            $global:NamedOutputs.ReportStatus | Should -Be 'Incomplete'
+            $global:NamedOutputs.PotentialHolders | Should -Be '[]'
+            $global:NamedOutputs.Inspections | Should -Match 'lookup failed'
+            (($captured | Out-String) + ($global:NamedOutputs | ConvertTo-Json)) | Should -Not -Match $script:privateMarker
+        }
+
+        It 'does not scan attachments when the target identity is unavailable' {
+            Mock Get-Datastore { [PSCustomObject]@{ Type = 'NFS' } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-View { throw 'must not run' } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+
+            Get-VmFileLock -VmName 'test-vm' | Out-Null
+
+            Should -Not -Invoke Get-View -ModuleName Microsoft.AVS.Management
+            $global:NamedOutputs.PotentialHolders | Should -Be '[]'
+            $global:NamedOutputs.Inspections | Should -Match 'identity is unavailable'
+            $global:NamedOutputs.ReportStatus | Should -Be 'Incomplete'
+        }
+
+        It 'reports an unavailable NFS host session without failing the inventory lookup' {
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
+            $session = [PSCustomObject]@{}
+            $session | Add-Member -MemberType ScriptProperty -Name Value -Value { throw 'SSH must not be initialized' }
+            $global:SSH_Sessions['esx-vm.example.test'] = $session
+            Mock Get-Datastore { [PSCustomObject]@{ Type = 'NFS' } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-View { } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+
+            { Get-VmFileLock -VmName 'test-vm' } | Should -Not -Throw
+            $global:NamedOutputs.ReportStatus | Should -Be 'Incomplete'
+            $global:NamedOutputs.OpenFileChecks | Should -Match 'Unknown'
+            Should -Not -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management
+        }
+
+        It 'uses the incomplete NFS lookup for mixed NFS and VMFS datastores' {
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
+            Mock Get-Datastore {
+                [PSCustomObject]@{ Type = 'NFS41' }
+                [PSCustomObject]@{ Type = 'VMFS' }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-View { } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+
+            Get-VmFileLock -VmName 'test-vm' | Out-Null
+
+            $global:NamedOutputs.ReportStatus | Should -Be 'Incomplete'
+            $global:NamedOutputs.PotentialHolders | Should -Be '[]'
+            Should -Not -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management -ParameterFilter {
+                $Command -match 'vmfsfilelockinfo|vmkfstools'
+            }
+        }
+
+        It 'does not return partial candidates when the NFS inventory exceeds its limit' {
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
+            Mock Get-Datastore { [PSCustomObject]@{ Type = 'NFS' } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-View { 1..4097 | ForEach-Object { [PSCustomObject]@{ Name = "vm-$_" } } } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+
+            Get-VmFileLock -VmName 'test-vm' | Out-Null
+
+            $global:NamedOutputs.PotentialHolders | Should -Be '[]'
+            $global:NamedOutputs.ReportStatus | Should -Be 'Incomplete'
+            $global:NamedOutputs.Inspections | Should -Match 'exceeded its limit'
+        }
+
+        It 'reports bounded NFS open-file indicators for descriptor and extent paths: <Type>' -TestCases @(
+            @{ Type = 'NFS' }
+            @{ Type = 'NFS41' }
+        ) {
+            param($Type)
+            $script:nfsType = $Type
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
+            $global:SSH_Sessions['esx-owner.example.test'] = [PSCustomObject]@{ Value = 'owner-session' }
+            Mock Get-Datastore { [PSCustomObject]@{ Type = $script:nfsType } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-VMHost {
+                [PSCustomObject]@{ Name = 'esx-vm.example.test' }
+                [PSCustomObject]@{ Name = 'esx-owner.example.test' }
+            } -ModuleName Microsoft.AVS.Management
+            Mock Get-View { } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+            Mock Invoke-SSHCommand {
+                if ($Command -like '*head -c*' -and $Command -notlike '*lsof*') {
+                    return [PSCustomObject]@{ ExitStatus = 0; Output = @('RW 2097152 VMFS "test-vm-flat.vmdk"'); Error = @() }
+                }
+                $null = $Command -match '__AVS_LSOF_[0-9a-f]{32}__'
+                $marker = $Matches[0]
+                $lines = if ($SSHSession -eq 'owner-session') {
+                    @('123 vmx FILE /vmfs/volumes/diskstore/data/test-vm.vmdk',
+                        '456 vmx FILE /vmfs/volumes/uuid-123/data/test-vm-flat.vmdk',
+                        "lsof warning $script:privateMarker")
+                }
+                else { @() }
+                [PSCustomObject]@{ ExitStatus = 0; Output = @($lines) + @("${marker}:0"); Error = @() }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession
+
+            $captured = @(Get-VmFileLock -VmName 'test-vm' *>&1)
+
+            $files = @($global:NamedOutputs.OpenFiles | ConvertFrom-Json)
+            $files.Count | Should -Be 2
+            @($files | Where-Object { $_.FilePath -ceq '/vmfs/volumes/diskstore/data/test-vm.vmdk' -and $_.Match -eq 'ExactPath' }).Count | Should -Be 1
+            @($files | Where-Object { $_.FilePath -ceq '/vmfs/volumes/diskstore/data/test-vm-flat.vmdk' -and $_.Match -eq 'RelativePathOnly' }).Count | Should -Be 1
+            @($files | Where-Object Host -NE 'esx-owner.example.test').Count | Should -Be 0
+            $checks = @($global:NamedOutputs.OpenFileChecks | ConvertFrom-Json)
+            @($checks | Where-Object { $_.Host -eq 'esx-owner.example.test' -and $_.Status -eq 'PossibleMatch' }).Count | Should -Be 1
+            @($checks | Where-Object { $_.Host -eq 'esx-vm.example.test' -and $_.Status -eq 'NoMatchObserved' }).Count | Should -Be 1
+            $global:NamedOutputs.ReportStatus | Should -Be 'Incomplete'
+            $global:NamedOutputs.Locks | Should -Be '[]'
+            (($captured | Out-String) + ($global:NamedOutputs | ConvertTo-Json)) | Should -Not -Match $script:privateMarker
+            Should -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management -Times 2 -Exactly -ParameterFilter {
+                $Command -match 'lsof' -and $Command -match 'timeout -s KILL -t 20'
+            }
+            Should -Invoke Get-VMHost -ModuleName Microsoft.AVS.Management -Times 1 -Exactly -ParameterFilter {
+                @($Datastore).Count -eq 1 -and $Datastore[0].Type -eq $script:nfsType
+            }
+        }
+
+        It 'does not match differently cased or partial NFS open-file paths' {
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
+            Mock Get-Datastore { [PSCustomObject]@{ Type = 'NFS' } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-VMHost { [PSCustomObject]@{ Name = 'esx-vm.example.test' } } -ModuleName Microsoft.AVS.Management
+            Mock Get-View { } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+            Mock Invoke-SSHCommand {
+                if ($Command -notlike '*lsof*') {
+                    return [PSCustomObject]@{ ExitStatus = 0; Output = @('RW 1 VMFS "test-vm-flat.vmdk"'); Error = @() }
+                }
+                $null = $Command -match '__AVS_LSOF_[0-9a-f]{32}__'
+                $marker = $Matches[0]
+                [PSCustomObject]@{
+                    ExitStatus = 0
+                    Output = @('123 vmx FILE /vmfs/volumes/uuid/data/Test-vm-flat.vmdk',
+                        '123 vmx FILE /vmfs/volumes/uuid/data/test-vm-flat.vmdk.bak',
+                        'lsof: WARNING /vmfs/volumes/uuid/data/test-vm-flat.vmdk', "${marker}:0")
+                    Error = @()
+                }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession
+
+            Get-VmFileLock -VmName 'test-vm' | Out-Null
+
+            $global:NamedOutputs.OpenFiles | Should -Be '[]'
+            $global:NamedOutputs.OpenFileChecks | Should -Match 'NoMatchObserved'
+            $global:NamedOutputs.ReportStatus | Should -Be 'Incomplete'
+        }
+
+        It 'marks NFS open-file failures or truncation unknown: <Case>' -TestCases @(
+            @{ Case = 'ExitFailure' }
+            @{ Case = 'MissingTrailer' }
+            @{ Case = 'Truncated' }
+            @{ Case = 'MultibyteTruncated' }
+            @{ Case = 'SshError' }
+        ) {
+            param($Case)
+            $script:openCase = $Case
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
+            Mock Get-Datastore { [PSCustomObject]@{ Type = 'NFS41' } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-VMHost { [PSCustomObject]@{ Name = 'esx-vm.example.test' } } -ModuleName Microsoft.AVS.Management
+            Mock Get-View { } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+            Mock Invoke-SSHCommand {
+                if ($Command -notlike '*lsof*') {
+                    return [PSCustomObject]@{ ExitStatus = 0; Output = @('RW 1 VMFS "test-vm-flat.vmdk"'); Error = @() }
+                }
+                $null = $Command -match '__AVS_LSOF_[0-9a-f]{32}__'
+                $marker = $Matches[0]
+                switch ($script:openCase) {
+                    'ExitFailure' { [PSCustomObject]@{ ExitStatus = 0; Output = @("${marker}:1"); Error = @() } }
+                    'MissingTrailer' { [PSCustomObject]@{ ExitStatus = 0; Output = @('partial'); Error = @() } }
+                    'Truncated' { [PSCustomObject]@{ ExitStatus = 0; Output = @(('x' * 262145), "${marker}:0"); Error = @() } }
+                    'MultibyteTruncated' { [PSCustomObject]@{ ExitStatus = 0; Output = @(([string][char]0xE9 * 131073), "${marker}:0"); Error = @() } }
+                    'SshError' { throw $script:privateMarker }
+                }
+            } -ModuleName Microsoft.AVS.Management -RemoveParameterType SSHSession
+
+            $captured = @(Get-VmFileLock -VmName 'test-vm' *>&1)
+
+            $global:NamedOutputs.OpenFiles | Should -Be '[]'
+            $global:NamedOutputs.OpenFileChecks | Should -Match 'Unknown'
+            $global:NamedOutputs.ReportStatus | Should -Be 'Incomplete'
+            (($captured | Out-String) + ($global:NamedOutputs | ConvertTo-Json)) | Should -Not -Match $script:privateMarker
+        }
+
+        It 'does not initialize sessions when NFS host inventory exceeds its limit' {
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
+            Mock Get-Datastore { [PSCustomObject]@{ Type = 'NFS' } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-VMHost { 1..33 | ForEach-Object { [PSCustomObject]@{ Name = "esx-$_" } } } -ModuleName Microsoft.AVS.Management
+            Mock Get-View { } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+
+            Get-VmFileLock -VmName 'test-vm' | Out-Null
+
+            $global:NamedOutputs.OpenFileChecks | Should -Match 'limits prevented'
+            Should -Not -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management
+        }
+
+        It 'does not expose failed lazy SSH session output in the NFS report or streams' {
+            $script:lockVm.ExtensionData.MoRef = @{ Value = 'vm-1' }
+            $session = [PSCustomObject]@{}
+            $session | Add-Member -MemberType ScriptProperty -Name Value -Value {
+                Write-Warning 'SYNTHETIC-PRIVATE-DETAIL'
+                Write-Error 'SYNTHETIC-PRIVATE-DETAIL'
+            }
+            $global:SSH_Sessions['esx-vm.example.test'] = $session
+            Mock Get-Datastore { [PSCustomObject]@{ Type = 'NFS' } } -ModuleName Microsoft.AVS.Management -RemoveParameterType RelatedObject, Server
+            Mock Get-VMHost { [PSCustomObject]@{ Name = 'esx-vm.example.test' } } -ModuleName Microsoft.AVS.Management
+            Mock Get-View { } -ModuleName Microsoft.AVS.Management -RemoveParameterType Server
+
+            $captured = @(Get-VmFileLock -VmName 'test-vm' *>&1)
+
+            $global:NamedOutputs.OpenFileChecks | Should -Match 'Unknown'
+            (($captured | Out-String) + ($global:NamedOutputs | ConvertTo-Json)) | Should -Not -Match $script:privateMarker
             Should -Not -Invoke Invoke-SSHCommand -ModuleName Microsoft.AVS.Management
         }
     }
