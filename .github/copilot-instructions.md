@@ -33,6 +33,7 @@ Full scripting guidelines: [docs/README.md](../docs/README.md). PR checklist: [C
 - Validate names against `Test-AVSProtectedObjectName` before creating/deleting policies or roles.
 - Use `SecureString` / `PSCredential` for any secrets or credentials — never log them.
 - Use `[AVSSecureFolder]` for appliance deployments requiring restricted access.
+- Pass secrets to an appliance only through OVF properties (deployment and rotation) — never via `Invoke-VMScript`, guest files, SSH/SFTP or config files.
 
 ### Error Handling
 

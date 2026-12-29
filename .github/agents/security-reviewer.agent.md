@@ -35,7 +35,7 @@ For appliance deployments that need restricted access:
 - Deploy into `[AVSSecureFolder]::GetOrCreate($name)`.
 - Re-secure objects after deployment with `[AVSSecureFolder]::Secure($folder)`.
 - Ensure `CloudAdmins` group gets ReadOnly (not Admin) permissions.
-- Pass credentials as OVA properties, never stored in accessible files.
+- Pass secrets to the appliance only through OVF properties (OVA deployment / vApp properties), at deployment and during rotation — never through guest operations or command text (`Invoke-VMScript` script text, files copied into the guest, SSH/SFTP, appliance config files), and never stored in accessible files.
 - See [Classes.ps1](../../Microsoft.AVS.Management/Classes.ps1) for the `AVSSecureFolder` implementation.
 
 ## HTTPS & Network

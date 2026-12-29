@@ -396,7 +396,7 @@ The `[AVSSecureFolder]` class (from `Microsoft.AVS.Management`) manages vSphere 
 
 - The appliance user must not have root access or direct access to the storage/file system where credentials are stored.
 - Deploy the appliance in a secure folder (`[AVSSecureFolder]::GetOrCreate()`), then re-secure with `[AVSSecureFolder]::Secure()` after deployment.
-- Pass credentials as OVA properties to the appliance, including during credential rotation.
+- Pass secrets (credentials, keys, tokens) to the appliance only through OVF properties (the OVA deployment / vApp properties), both at deployment and during credential rotation. Never deliver secrets through guest operations or command text — for example `Invoke-VMScript` script text, files copied into the guest, SSH/SFTP commands or files, or appliance configuration files.
 - The appliance must enforce HTTPS with host authentication when communicating with vCenter.
 - Credentials must never be logged; no diagnostic bundle may include credentials.
 - The vendor must provide cmdlets to rotate the service account password and to perform appliance updates including security patches.

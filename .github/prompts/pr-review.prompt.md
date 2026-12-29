@@ -25,6 +25,7 @@ For each changed `.psm1` / `.ps1` file, verify:
 - [ ] No calls to `Connect-VIServer` or `Connect-SsoAdminServer`
 - [ ] No elevation of `cloudadmins` privileges
 - [ ] Appliance deployments use `[AVSSecureFolder]` for restricted access
+- [ ] Secrets reach appliances only through OVF properties (deployment and rotation), never via `Invoke-VMScript`, guest files, SSH/SFTP or config files
 
 ### Error Handling
 - [ ] Prerequisites validated before making changes (fail early)
